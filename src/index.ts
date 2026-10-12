@@ -1,5 +1,6 @@
 import axios, { type AxiosInstance, AxiosError } from 'axios';
 import axiosRetry from 'axios-retry';
+import { canonicalUrlFor } from './endpoints';
 import * as jose from 'jose';
 import { machineIdSync } from 'node-machine-id';
 import NodeCache from 'node-cache';
@@ -253,6 +254,27 @@ export class LicenseFlowClient {
         this.api = axios.create({
             baseURL: config.baseUrl,
             headers,
+        });
+
+        // v2.3: send core calls to canonical REST paths on the LicenseFlow
+        // gateway; fall back once to the legacy path if the gateway 404s.
+        this.api.interceptors.request.use((req) => {
+            const url = req.url ?? '';
+            if (!(req as any).__lfLegacy && !/^https?:/i.test(url)) {
+                const canonical = canonicalUrlFor(req.baseURL ?? config.baseUrl, url);
+                if (canonical) {
+                    (req as any).__lfLegacyUrl = url;
+                    req.url = canonical;
+                }
+            }
+            return req;
+        });
+        this.api.interceptors.response.use(undefined, (error: AxiosError) => {
+            const req: any = error.config;
+            if (error.response?.status === 404 && req?.__lfLegacyUrl && !req.__lfLegacy) {
+                return this.api.request({ ...req, url: req.__lfLegacyUrl, __lfLegacy: true });
+            }
+            return Promise.reject(error);
         });
 
         // Configure Retries
