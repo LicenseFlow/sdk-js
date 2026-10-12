@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { canonicalUrlFor } from '../src/endpoints';
+import { canonicalUrlFor } from '../src/endpoints.js';
 
 describe('canonical endpoints', () => {
   it('maps legacy verify to the new address on the LicenseFlow gateway', () => {

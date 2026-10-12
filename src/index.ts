@@ -1,6 +1,6 @@
 import axios, { type AxiosInstance, AxiosError } from 'axios';
 import axiosRetry from 'axios-retry';
-import { canonicalUrlFor } from './endpoints';
+import { canonicalUrlFor } from './endpoints.js';
 import * as jose from 'jose';
 import { machineIdSync } from 'node-machine-id';
 import NodeCache from 'node-cache';
