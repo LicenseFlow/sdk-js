@@ -271,7 +271,7 @@ export class LicenseFlowClient {
         });
         this.api.interceptors.response.use(undefined, (error: AxiosError) => {
             const req: any = error.config;
-            if (error.response?.status === 404 && req?.__lfLegacyUrl && !req.__lfLegacy) {
+            if (error.response?.status === 404 && !error.response.headers?.['x-licenseflow-route'] && req?.__lfLegacyUrl && !req.__lfLegacy) {
                 return this.api.request({ ...req, url: req.__lfLegacyUrl, __lfLegacy: true });
             }
             return Promise.reject(error);
