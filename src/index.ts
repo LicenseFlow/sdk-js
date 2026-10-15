@@ -1,5 +1,5 @@
 import axios, { type AxiosInstance, AxiosError } from 'axios';
-import { AuditLogger, type AuditLogOptions } from './auditLog';
+import { AuditLogger, type AuditLogOptions } from './auditLog.js';
 import axiosRetry from 'axios-retry';
 import { canonicalUrlFor } from './endpoints.js';
 import * as jose from 'jose';
@@ -1173,5 +1173,5 @@ export class LicenseFlowClient {
     }
 }
 
-export { AuditLogger, maskLicense, formatAuditLine } from './auditLog';
-export type { AuditLogOptions, AuditEvent } from './auditLog';
+export { AuditLogger, maskLicense, formatAuditLine } from './auditLog.js';
+export type { AuditLogOptions, AuditEvent } from './auditLog.js';
