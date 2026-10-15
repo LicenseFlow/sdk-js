@@ -1,4 +1,5 @@
 import axios, { type AxiosInstance, AxiosError } from 'axios';
+import { AuditLogger, type AuditLogOptions } from './auditLog';
 import axiosRetry from 'axios-retry';
 import { canonicalUrlFor } from './endpoints.js';
 import * as jose from 'jose';
@@ -46,6 +47,8 @@ export interface LicenseFlowConfig {
     jwtSecret?: string;
     cacheTTL?: number; // Caching TTL in seconds (default 300)
     retries?: number;  // Number of retries for network errors (default 3)
+    /** Opt-in local audit txt file (or set LICENSEFLOW_AUDIT_LOG=1). */
+    auditLog?: AuditLogOptions;
 }
 
 export interface ActivationPayload {
@@ -225,6 +228,7 @@ export interface AuthorizationDecision {
 
 export class LicenseFlowClient {
     private api: AxiosInstance;
+    private audit: AuditLogger;
     private config: LicenseFlowConfig;
     private cache: NodeCache;
 
@@ -236,6 +240,7 @@ export class LicenseFlowClient {
         };
 
         this.cache = new NodeCache({ stdTTL: this.config.cacheTTL });
+        this.audit = new AuditLogger(config.auditLog);
 
         const headers: Record<string, string> = {
             'Content-Type': 'application/json',
@@ -274,6 +279,24 @@ export class LicenseFlowClient {
             if (error.response?.status === 404 && !error.response.headers?.['x-licenseflow-route'] && req?.__lfLegacyUrl && !req.__lfLegacy) {
                 return this.api.request({ ...req, url: req.__lfLegacyUrl, __lfLegacy: true });
             }
+            return Promise.reject(error);
+        });
+
+        // Local audit trail (opt-in)
+        const actionOf = (url: string) => (url.split('?')[0].split('/').filter(Boolean).slice(-2).join('.') || 'request');
+        const licenseOf = (data: unknown): string | undefined => {
+            try { const d = typeof data === 'string' ? JSON.parse(data) : data as any; return d?.license_key; } catch { return undefined; }
+        };
+        this.api.interceptors.request.use((req) => { (req as any).__lfStart = Date.now(); return req; });
+        this.api.interceptors.response.use((res) => {
+            const req: any = res.config;
+            void this.audit.write({ action: actionOf(req.url ?? ''), license: licenseOf(req.data), result: 'ok', status: res.status,
+                durationMs: req.__lfStart ? Date.now() - req.__lfStart : undefined, requestId: res.headers?.['x-request-id'] ?? res.headers?.['cf-ray'] });
+            return res;
+        }, (error: AxiosError) => {
+            const req: any = error.config ?? {};
+            void this.audit.write({ action: actionOf(req.url ?? ''), license: licenseOf(req.data), result: 'error', status: error.response?.status,
+                durationMs: req.__lfStart ? Date.now() - req.__lfStart : undefined, requestId: (error.response?.headers as any)?.['x-request-id'], detail: error.message });
             return Promise.reject(error);
         });
 
@@ -1149,3 +1172,6 @@ export class LicenseFlowClient {
         return new LicenseFlowError(error.message || 'Unknown error');
     }
 }
+
+export { AuditLogger, maskLicense, formatAuditLine } from './auditLog';
+export type { AuditLogOptions, AuditEvent } from './auditLog';
