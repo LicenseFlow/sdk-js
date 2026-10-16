@@ -1,5 +1,7 @@
 import axios, { type AxiosInstance, AxiosError } from 'axios';
+import { AuditLogger, type AuditLogOptions } from './auditLog.js';
 import axiosRetry from 'axios-retry';
+import { canonicalUrlFor } from './endpoints.js';
 import * as jose from 'jose';
 import { machineIdSync } from 'node-machine-id';
 import NodeCache from 'node-cache';
@@ -46,6 +48,8 @@ export interface LicenseFlowConfig {
     jwtSecret?: string;
     cacheTTL?: number; // Caching TTL in seconds (default 300)
     retries?: number;  // Number of retries for network errors (default 3)
+    /** Opt-in local audit txt file (or set LICENSEFLOW_AUDIT_LOG=1). */
+    auditLog?: AuditLogOptions;
 }
 
 export interface ActivationPayload {
@@ -228,6 +232,7 @@ export interface AuthorizationDecision {
 
 export class LicenseFlowClient {
     private api: AxiosInstance;
+    private audit: AuditLogger;
     private config: LicenseFlowConfig;
     private cache: NodeCache;
 
@@ -239,6 +244,7 @@ export class LicenseFlowClient {
         };
 
         this.cache = new NodeCache({ stdTTL: this.config.cacheTTL });
+        this.audit = new AuditLogger(config.auditLog);
 
         const headers: Record<string, string> = {
             'Content-Type': 'application/json',
@@ -257,6 +263,45 @@ export class LicenseFlowClient {
         this.api = axios.create({
             baseURL: config.baseUrl,
             headers,
+        });
+
+        // v2.3: send core calls to canonical REST paths on the LicenseFlow
+        // gateway; fall back once to the legacy path if the gateway 404s.
+        this.api.interceptors.request.use((req) => {
+            const url = req.url ?? '';
+            if (!(req as any).__lfLegacy && !/^https?:/i.test(url)) {
+                const canonical = canonicalUrlFor(req.baseURL ?? config.baseUrl, url);
+                if (canonical) {
+                    (req as any).__lfLegacyUrl = url;
+                    req.url = canonical;
+                }
+            }
+            return req;
+        });
+        this.api.interceptors.response.use(undefined, (error: AxiosError) => {
+            const req: any = error.config;
+            if (error.response?.status === 404 && !error.response.headers?.['x-licenseflow-route'] && req?.__lfLegacyUrl && !req.__lfLegacy) {
+                return this.api.request({ ...req, url: req.__lfLegacyUrl, __lfLegacy: true });
+            }
+            return Promise.reject(error);
+        });
+
+        // Local audit trail (opt-in)
+        const actionOf = (url: string) => (url.split('?')[0].split('/').filter(Boolean).slice(-2).join('.') || 'request');
+        const licenseOf = (data: unknown): string | undefined => {
+            try { const d = typeof data === 'string' ? JSON.parse(data) : data as any; return d?.license_key; } catch { return undefined; }
+        };
+        this.api.interceptors.request.use((req) => { (req as any).__lfStart = Date.now(); return req; });
+        this.api.interceptors.response.use((res) => {
+            const req: any = res.config;
+            void this.audit.write({ action: actionOf(req.url ?? ''), license: licenseOf(req.data), result: 'ok', status: res.status,
+                durationMs: req.__lfStart ? Date.now() - req.__lfStart : undefined, requestId: res.headers?.['x-request-id'] ?? res.headers?.['cf-ray'] });
+            return res;
+        }, (error: AxiosError) => {
+            const req: any = error.config ?? {};
+            void this.audit.write({ action: actionOf(req.url ?? ''), license: licenseOf(req.data), result: 'error', status: error.response?.status,
+                durationMs: req.__lfStart ? Date.now() - req.__lfStart : undefined, requestId: (error.response?.headers as any)?.['x-request-id'], detail: error.message });
+            return Promise.reject(error);
         });
 
         // Configure Retries
@@ -1152,3 +1197,6 @@ export class LicenseFlowClient {
         return new LicenseFlowError(error.message || 'Unknown error');
     }
 }
+
+export { AuditLogger, maskLicense, formatAuditLine } from './auditLog.js';
+export type { AuditLogOptions, AuditEvent } from './auditLog.js';
