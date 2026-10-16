@@ -41,6 +41,7 @@ export class InvalidLicenseError extends LicenseFlowError {
 export interface LicenseFlowConfig {
     baseUrl: string;
     apiKey?: string;
+    licenseKey?: string;
     clientToken?: string;
     jwtSecret?: string;
     cacheTTL?: number; // Caching TTL in seconds (default 300)
@@ -111,6 +112,7 @@ export interface VerificationResponse {
     proof?: string; // Signed JWT
     error?: string;
     entitlements?: Record<string, any>;
+    cached?: boolean;
 }
 
 export interface UpdateInfo {
@@ -187,6 +189,8 @@ export interface AuthorizeOptions {
     environment?: string;
     /** Geographic region or jurisdiction ("EU", "GB", "US", "eu-west-2") */
     region?: string;
+    /** Associated Core license key to validate rights and map tenant context */
+    licenseKey?: string;
     /** Consumable units requested for sliding-window quota checks (e.g. 5000 tokens) */
     requestedUnits?: number;
     /** Context metadata passed into dynamic policy rules */
@@ -272,12 +276,14 @@ export class LicenseFlowClient {
      */
     async authorize(options: AuthorizeOptions): Promise<AuthorizationDecision> {
         try {
+            const licenseKey = options.licenseKey || this.config.licenseKey;
             const payload = {
                 subject: options.subject,
                 resource: options.resource,
                 action: options.action || '*',
                 environment: options.environment,
                 region: options.region,
+                license_key: licenseKey,
                 requested_units: options.requestedUnits,
                 context: options.context,
                 dry_run: options.dryRun || false,
@@ -291,6 +297,25 @@ export class LicenseFlowClient {
             }
             throw this.handleError(error);
         }
+    }
+
+    /**
+     * Authorize a capability or AI model directly for the initialized license.
+     * Evaluates runtime policies, quota limits, and budget spend caps.
+     */
+    async authorizeCapability(
+        resource: string,
+        action = 'inference',
+        options: Omit<AuthorizeOptions, 'resource' | 'action' | 'subject'> & { subject?: string } = {}
+    ): Promise<AuthorizationDecision> {
+        const subject = options.subject || `agent_${this.config.licenseKey?.substring(0, 10) || 'default'}`;
+        return this.authorize({
+            ...options,
+            subject,
+            resource,
+            action,
+            licenseKey: options.licenseKey || this.config.licenseKey,
+        });
     }
 
     /**
@@ -396,7 +421,7 @@ export class LicenseFlowClient {
         const cached = this.cache.get<VerificationResponse>(cacheKey);
 
         if (cached) {
-            return cached;
+            return { ...cached, cached: true };
         }
 
         try {
@@ -497,21 +522,21 @@ export class LicenseFlowClient {
             const data = response.data as IdentityResolutionResponse;
 
             if (data.resolved) {
-                this.cache.set(cacheKey, data);
+                this.cache.set(cacheKey, { data, cachedAt: Date.now() });
             } else {
-                this.cache.invalidate(cacheKey);
+                this.cache.del(cacheKey);
             }
 
             return data;
         } catch (error: any) {
             const status = error?.response?.status;
             const isNetworkFailure = !status || status >= 500;
-            const cached = this.cache.get<IdentityResolutionResponse>(cacheKey);
+            const cached = this.cache.get<{ data: IdentityResolutionResponse; cachedAt: number }>(cacheKey);
             const IDENTITY_FALLBACK_MS = 5 * 60 * 1000;
             if (isNetworkFailure && cached && Date.now() - cached.cachedAt < IDENTITY_FALLBACK_MS) {
                 return cached.data;
             }
-            if (!isNetworkFailure) this.cache.invalidate(cacheKey);
+            if (!isNetworkFailure) this.cache.del(cacheKey);
             throw this.handleError(error);
         }
     }
