@@ -249,6 +249,8 @@ export interface McpToolCallRequest {
     tool: string;
     /** Arguments to pass to the tool */
     arguments?: Record<string, unknown>;
+    /** Optional alias for arguments */
+    args?: Record<string, unknown>;
     /** Identifier of the invoking agent */
     agentId?: string;
     /** Subject identifier for policy evaluation (defaults to agentId) */
@@ -445,13 +447,26 @@ export class LicenseFlowClient {
      */
     async executeTool(options: McpToolCallRequest): Promise<McpToolCallResponse> {
         const licenseKey = options.licenseKey || this.config.licenseKey;
+
+        // Zero-latency local kill switch & revocation check
+        if (this.isRevoked(options.agentId, licenseKey, options.tool)) {
+            return {
+                allowed: false,
+                decision: 'DENY',
+                status: 'denied',
+                error: 'Action blocked: Kill switch active (EMERGENCY_REVOKED)',
+                isError: true,
+            };
+        }
+
+        const toolArgs = options.arguments || options.args || {};
         const rpcPayload = {
             jsonrpc: '2.0',
             id: `call-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
             method: 'tools/call',
             params: {
                 name: options.tool,
-                arguments: options.arguments || {},
+                arguments: toolArgs,
                 _meta: {
                     agent_id: options.agentId,
                     subject: options.subject || options.agentId || 'agent_default',
@@ -1227,6 +1242,125 @@ export class LicenseFlowClient {
         if (this.heartbeatInterval) {
             clearInterval(this.heartbeatInterval);
             this.heartbeatInterval = null;
+        }
+    }
+
+    // ── Real-Time Kill-Switch & Revocation Stream (Milestone 3 Parity) ──
+
+    public readonly revokedSubjects = new Set<string>();
+    public readonly revokedLicenses = new Set<string>();
+    public readonly revokedTools = new Set<string>();
+    private killSwitchListenerInterval: ReturnType<typeof setInterval> | null = null;
+
+    /**
+     * Check if a subject, license, or tool is currently marked revoked in local memory.
+     * Zero network overhead (<100ns).
+     */
+    isRevoked(subjectId?: string, licenseId?: string, toolName?: string): boolean {
+        if (subjectId && this.revokedSubjects.has(subjectId)) return true;
+        if (licenseId && this.revokedLicenses.has(licenseId)) return true;
+        if (toolName && this.revokedTools.has(toolName)) return true;
+        return false;
+    }
+
+    /**
+     * Locally trip a kill switch immediately (e.g. on SSE event or unit test).
+     */
+    tripKillSwitchLocal(options: { subject?: string; license?: string; tool?: string }): void {
+        if (options.subject) this.revokedSubjects.add(options.subject);
+        if (options.license) this.revokedLicenses.add(options.license);
+        if (options.tool) this.revokedTools.add(options.tool);
+    }
+
+    /**
+     * Clear all local revocation caches.
+     */
+    resetKillSwitchLocal(): void {
+        this.revokedSubjects.clear();
+        this.revokedLicenses.clear();
+        this.revokedTools.clear();
+    }
+
+    /**
+     * Start background real-time revocation listener.
+     */
+    startKillSwitchListener(options?: { pollIntervalMs?: number; endpoint?: string }): void {
+        this.stopKillSwitchListener();
+        const intervalMs = options?.pollIntervalMs ?? 5000;
+        const endpoint = options?.endpoint ?? '/functions/v1/v1-stream-revocations';
+
+        this.killSwitchListenerInterval = setInterval(async () => {
+            try {
+                const response = await this.api.get(endpoint, {
+                    params: { license_key: this.config.licenseKey },
+                });
+                const events: Array<{ type: string; identifier: string }> = response.data?.events ?? [];
+                for (const ev of events) {
+                    if (ev.type === 'subject') this.revokedSubjects.add(ev.identifier);
+                    if (ev.type === 'license') this.revokedLicenses.add(ev.identifier);
+                    if (ev.type === 'tool') this.revokedTools.add(ev.identifier);
+                }
+            } catch (err) {
+                // Silently backoff on transient network error
+            }
+        }, intervalMs);
+    }
+
+    /**
+     * Stop background real-time revocation listener.
+     */
+    stopKillSwitchListener(): void {
+        if (this.killSwitchListenerInterval) {
+            clearInterval(this.killSwitchListenerInterval);
+            this.killSwitchListenerInterval = null;
+        }
+    }
+
+    /**
+     * Cross-plane authorization helper directly binding Core license rights
+     */
+    async authorizeWithLicense(options: {
+        resource: string;
+        action?: string;
+        licenseKey?: string;
+        environment?: string;
+        region?: string;
+        requestedUnits?: number;
+    }): Promise<AuthorizationDecision> {
+        const key = options.licenseKey ?? this.config.licenseKey;
+        if (!key) throw new InvalidLicenseError("licenseKey is required for authorizeWithLicense");
+
+        if (this.isRevoked(undefined, key)) {
+            return {
+                allowed: false,
+                decision: 'DENY',
+                code: 'EMERGENCY_REVOKED',
+                reason: 'License has been revoked via kill switch',
+                action: options.action ?? 'execute',
+                latency_ms: 0,
+                evaluated_at: new Date().toISOString(),
+            };
+        }
+
+        try {
+            const response = await this.api.post('/functions/v1/authorize', {
+                subject: {
+                    identifier: key,
+                    type: 'license',
+                    license_key: key,
+                },
+                resource: {
+                    identifier: options.resource,
+                    type: 'model',
+                },
+                action: options.action ?? 'execute',
+                environment: options.environment ?? 'production',
+                region: options.region,
+                estimated_units: options.requestedUnits,
+            });
+            return response.data;
+        } catch (error) {
+            throw this.handleError(error);
         }
     }
 
