@@ -40,6 +40,20 @@ export class InvalidLicenseError extends LicenseFlowError {
     }
 }
 
+export class ApprovalRequiredError extends LicenseFlowError {
+    constructor(public approvalRequestId: string, message = 'Action requires human approval before execution') {
+        super(message, 'APPROVAL_REQUIRED', 202);
+        this.name = 'ApprovalRequiredError';
+    }
+}
+
+export class PolicyDeniedError extends LicenseFlowError {
+    constructor(message: string, public reason?: string, public code = 'POLICY_DENIED') {
+        super(message, code, 403);
+        this.name = 'PolicyDeniedError';
+    }
+}
+
 export interface LicenseFlowConfig {
     baseUrl: string;
     apiKey?: string;
@@ -230,6 +244,54 @@ export interface AuthorizationDecision {
     evaluated_at: string;
 }
 
+export interface McpToolCallRequest {
+    /** Name of the tool to invoke */
+    tool: string;
+    /** Arguments to pass to the tool */
+    arguments?: Record<string, unknown>;
+    /** Identifier of the invoking agent */
+    agentId?: string;
+    /** Subject identifier for policy evaluation (defaults to agentId) */
+    subject?: string;
+    /** Registered MCP server UUID or slug */
+    mcpServerId?: string;
+    /** Downstream MCP server endpoint (must pass SSRF egress checks) */
+    downstreamUrl?: string;
+    /** Target operational environment (e.g. "production", "development") */
+    environment?: string;
+    /** Geographic region or jurisdiction (e.g. "EU", "US") */
+    region?: string;
+    /** Core or Plus license key */
+    licenseKey?: string;
+    /** Optional custom headers to forward downstream */
+    downstreamHeaders?: Record<string, string>;
+}
+
+export interface McpToolCallResponse {
+    allowed: boolean;
+    decision: 'ALLOW' | 'DENY' | 'REQUIRE_APPROVAL' | 'THROTTLE';
+    status: 'executed' | 'denied' | 'pending_approval' | 'error';
+    result?: unknown;
+    error?: string;
+    approvalRequestId?: string;
+    isError?: boolean;
+    rawRpcResponse?: unknown;
+}
+
+export interface McpListToolsRequest {
+    agentId?: string;
+    subject?: string;
+    mcpServerId?: string;
+    downstreamUrl?: string;
+    licenseKey?: string;
+}
+
+export interface McpToolDefinition {
+    name: string;
+    description?: string;
+    inputSchema?: Record<string, unknown>;
+}
+
 export class LicenseFlowClient {
     private api: AxiosInstance;
     private audit: AuditLogger;
@@ -374,6 +436,173 @@ export class LicenseFlowClient {
         } catch {
             return false;
         }
+    }
+
+    /**
+     * MCP Enforcement Gateway: Execute Tool with Pre-Flight Runtime Enforcement
+     * Intercepts tool calls before execution, enforcing kill switches, policy rules,
+     * human approval gates, and SSRF boundaries.
+     */
+    async executeTool(options: McpToolCallRequest): Promise<McpToolCallResponse> {
+        const licenseKey = options.licenseKey || this.config.licenseKey;
+        const rpcPayload = {
+            jsonrpc: '2.0',
+            id: `call-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+            method: 'tools/call',
+            params: {
+                name: options.tool,
+                arguments: options.arguments || {},
+                _meta: {
+                    agent_id: options.agentId,
+                    subject: options.subject || options.agentId || 'agent_default',
+                    mcp_server_id: options.mcpServerId,
+                    downstream_url: options.downstreamUrl,
+                    environment: options.environment,
+                    region: options.region,
+                    license_key: licenseKey,
+                    headers: options.downstreamHeaders,
+                },
+            },
+        };
+
+        try {
+            const response = await this.api.post('/functions/v1/mcp-gateway', rpcPayload, {
+                headers: licenseKey ? { 'x-license-key': licenseKey } : undefined,
+            });
+
+            const data = response.data;
+            if (data?.error) {
+                const errData = data.error.data || {};
+                const decision = errData.decision || (data.error.code === 20201 ? 'REQUIRE_APPROVAL' : 'DENY');
+                return {
+                    allowed: false,
+                    decision,
+                    status: decision === 'REQUIRE_APPROVAL' ? 'pending_approval' : 'denied',
+                    error: data.error.message,
+                    approvalRequestId: errData.approval_request_id,
+                    isError: true,
+                    rawRpcResponse: data,
+                };
+            }
+
+            return {
+                allowed: true,
+                decision: 'ALLOW',
+                status: 'executed',
+                result: data?.result?.content ?? data?.result,
+                isError: data?.result?.isError ?? false,
+                rawRpcResponse: data,
+            };
+        } catch (error: any) {
+            const errResp = error.response?.data;
+            if (errResp?.error) {
+                const errData = errResp.error.data || {};
+                const decision = errData.decision || (errResp.error.code === 20201 ? 'REQUIRE_APPROVAL' : 'DENY');
+                return {
+                    allowed: false,
+                    decision,
+                    status: decision === 'REQUIRE_APPROVAL' ? 'pending_approval' : 'denied',
+                    error: errResp.error.message,
+                    approvalRequestId: errData.approval_request_id,
+                    isError: true,
+                    rawRpcResponse: errResp,
+                };
+            }
+            throw this.handleError(error);
+        }
+    }
+
+    /**
+     * MCP Enforcement Gateway: List Permitted Tools
+     * Intercepts tool discovery, filtering out forbidden or unentitled tools.
+     */
+    async listTools(options: McpListToolsRequest = {}): Promise<{ tools: McpToolDefinition[]; rawRpcResponse?: unknown }> {
+        const licenseKey = options.licenseKey || this.config.licenseKey;
+        const rpcPayload = {
+            jsonrpc: '2.0',
+            id: `list-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+            method: 'tools/list',
+            params: {
+                _meta: {
+                    agent_id: options.agentId,
+                    subject: options.subject || options.agentId || 'agent_default',
+                    mcp_server_id: options.mcpServerId,
+                    downstream_url: options.downstreamUrl,
+                    license_key: licenseKey,
+                },
+            },
+        };
+
+        try {
+            const response = await this.api.post('/functions/v1/mcp-gateway', rpcPayload, {
+                headers: licenseKey ? { 'x-license-key': licenseKey } : undefined,
+            });
+
+            const data = response.data;
+            if (data?.error) {
+                throw new LicenseFlowError(data.error.message, 'MCP_LIST_FAILED', data.error.code);
+            }
+
+            return {
+                tools: data?.result?.tools || [],
+                rawRpcResponse: data,
+            };
+        } catch (error: any) {
+            throw this.handleError(error);
+        }
+    }
+
+    /**
+     * Agent Runtime Middleware: Wrap a tool execution handler
+     * Automatically verifies authorization and policy enforcement before invoking the handler.
+     * Prevents execution and throws ApprovalRequiredError or PolicyDeniedError if disallowed.
+     */
+    wrapTool<TArgs extends Record<string, unknown> = Record<string, unknown>, TResult = unknown>(
+        toolName: string,
+        toolFn: (args: TArgs) => Promise<TResult>,
+        options: Omit<McpToolCallRequest, 'tool' | 'arguments'> = {}
+    ): (args: TArgs) => Promise<TResult> {
+        return async (args: TArgs): Promise<TResult> => {
+            // If downstreamUrl is supplied, route through the central MCP Enforcement Gateway
+            if (options.downstreamUrl) {
+                const res = await this.executeTool({
+                    ...options,
+                    tool: toolName,
+                    arguments: args,
+                });
+                if (!res.allowed) {
+                    if (res.decision === 'REQUIRE_APPROVAL' && res.approvalRequestId) {
+                        throw new ApprovalRequiredError(res.approvalRequestId, res.error);
+                    }
+                    throw new PolicyDeniedError(res.error || 'Execution denied by policy', res.error);
+                }
+                return res.result as TResult;
+            }
+
+            // Local tool execution: run pre-flight policy evaluation before running toolFn
+            const authDecision = await this.authorize({
+                subject: options.subject || options.agentId || 'agent_default',
+                resource: `tool:${toolName}`,
+                action: 'execute',
+                environment: options.environment,
+                region: options.region,
+                licenseKey: options.licenseKey || this.config.licenseKey,
+                context: {
+                    arguments: args,
+                    mcp_server_id: options.mcpServerId,
+                },
+            });
+
+            if (!authDecision.allowed) {
+                if (authDecision.decision === 'REQUIRE_APPROVAL' && authDecision.approval_request_id) {
+                    throw new ApprovalRequiredError(authDecision.approval_request_id, authDecision.reason);
+                }
+                throw new PolicyDeniedError(authDecision.reason || 'Policy denied tool execution', authDecision.code);
+            }
+
+            // If allowed, execute underlying handler
+            return await toolFn(args);
+        };
     }
 
     /**

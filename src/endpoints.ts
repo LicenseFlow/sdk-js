@@ -13,6 +13,7 @@ export const CANONICAL_ENDPOINTS: Readonly<Record<string, string>> = Object.free
   'resolve-entitlements': '/v1/entitlements/resolve',
   'check-entitlement': '/v1/entitlements/check',
   'authorize': '/v1/access/authorize',
+  'mcp-gateway': '/v1/mcp-gateway',
 });
 
 const GATEWAY_HOST = 'api.licenseflow.dev';

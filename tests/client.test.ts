@@ -85,4 +85,145 @@ describe('LicenseFlowClient', () => {
         await expect(client.verify({ license_key: 'TEST-KEY' }))
             .rejects.toThrow(InvalidLicenseError);
     });
+
+    it('should execute tool via mcp-gateway when allowed', async () => {
+        server.use(
+            http.post('https://api.test/functions/v1/mcp-gateway', () => {
+                return HttpResponse.json({
+                    jsonrpc: '2.0',
+                    id: '1',
+                    result: {
+                        content: [{ type: 'text', text: 'Queried 5 records' }],
+                        isError: false,
+                    },
+                });
+            })
+        );
+
+        const res = await client.executeTool({
+            tool: 'query_records',
+            arguments: { table: 'users' },
+            agentId: 'agent_007',
+        });
+
+        expect(res.allowed).toBe(true);
+        expect(res.status).toBe('executed');
+        expect(res.result).toEqual([{ type: 'text', text: 'Queried 5 records' }]);
+    });
+
+    it('should intercept and block tool when policy denies', async () => {
+        server.use(
+            http.post('https://api.test/functions/v1/mcp-gateway', () => {
+                return HttpResponse.json({
+                    jsonrpc: '2.0',
+                    id: '1',
+                    error: {
+                        code: 40301,
+                        message: 'Policy evaluation denied execution: production delete forbidden',
+                        data: { decision: 'DENY', reason: 'production delete forbidden' },
+                    },
+                });
+            })
+        );
+
+        const res = await client.executeTool({
+            tool: 'drop_database',
+            arguments: { db: 'prod' },
+            agentId: 'agent_007',
+        });
+
+        expect(res.allowed).toBe(false);
+        expect(res.decision).toBe('DENY');
+        expect(res.status).toBe('denied');
+        expect(res.error).toContain('denied execution');
+    });
+
+    it('should intercept tool call and require approval ticket', async () => {
+        server.use(
+            http.post('https://api.test/functions/v1/mcp-gateway', () => {
+                return HttpResponse.json({
+                    jsonrpc: '2.0',
+                    id: '1',
+                    error: {
+                        code: 20201,
+                        message: 'Tool execution intercepted: pending human approval',
+                        data: { decision: 'REQUIRE_APPROVAL', approval_request_id: 'appr_req_999' },
+                    },
+                });
+            })
+        );
+
+        const res = await client.executeTool({
+            tool: 'transfer_funds',
+            arguments: { amount: 10000 },
+        });
+
+        expect(res.allowed).toBe(false);
+        expect(res.decision).toBe('REQUIRE_APPROVAL');
+        expect(res.status).toBe('pending_approval');
+        expect(res.approvalRequestId).toBe('appr_req_999');
+    });
+
+    it('should filter tool discovery in listTools', async () => {
+        server.use(
+            http.post('https://api.test/functions/v1/mcp-gateway', () => {
+                return HttpResponse.json({
+                    jsonrpc: '2.0',
+                    id: '1',
+                    result: {
+                        tools: [
+                            { name: 'read_doc', description: 'Read document' },
+                        ],
+                    },
+                });
+            })
+        );
+
+        const res = await client.listTools({ agentId: 'agent_007' });
+        expect(res.tools).toHaveLength(1);
+        expect(res.tools[0].name).toBe('read_doc');
+    });
+
+    it('should wrap local tool and enforce runtime policies via wrapTool', async () => {
+        // Mock authorize endpoint
+        server.use(
+            http.post('https://api.test/functions/v1/authorize', async ({ request }) => {
+                const body: any = await request.json();
+                if (body.resource === 'tool:dangerous_tool') {
+                    return HttpResponse.json({
+                        allowed: false,
+                        decision: 'DENY',
+                        code: 'POLICY_DENIED',
+                        reason: 'Dangerous tool forbidden in this environment',
+                    });
+                }
+                return HttpResponse.json({
+                    allowed: true,
+                    decision: 'ALLOW',
+                    code: 'PERMITTED',
+                    reason: 'Allowed',
+                });
+            })
+        );
+
+        let executionCount = 0;
+        const myTool = client.wrapTool('dangerous_tool', async (args: { action: string }) => {
+            executionCount++;
+            return `Executed ${args.action}`;
+        });
+
+        // Calling wrapped dangerous tool must throw and NEVER run executionCount
+        await expect(myTool({ action: 'format_drive' })).rejects.toThrow('Dangerous tool forbidden');
+        expect(executionCount).toBe(0);
+
+        // Safe tool allows execution
+        const safeTool = client.wrapTool('safe_tool', async (args: { query: string }) => {
+            executionCount++;
+            return `Result for ${args.query}`;
+        });
+
+        const output = await safeTool({ query: 'hello' });
+        expect(output).toBe('Result for hello');
+        expect(executionCount).toBe(1);
+    });
 });
