@@ -226,4 +226,115 @@ describe('LicenseFlowClient', () => {
         expect(output).toBe('Result for hello');
         expect(executionCount).toBe(1);
     });
+
+    it('should instantly block authorize and executeTool via local kill switch without network call', async () => {
+        client.tripKillSwitchLocal({ subject: 'rogue_agent', license: 'REVOKED_LIC', tool: 'format_drive' });
+
+        expect(client.isRevoked('rogue_agent')).toBe(true);
+        expect(client.isRevoked(undefined, 'REVOKED_LIC')).toBe(true);
+        expect(client.isRevoked(undefined, undefined, 'format_drive')).toBe(true);
+        expect(client.isRevoked('safe_agent')).toBe(false);
+
+        // Pre-flight authorize test
+        const authDecision = await client.authorize({
+            subject: 'rogue_agent',
+            resource: 'model:gpt-4o',
+        });
+        expect(authDecision.allowed).toBe(false);
+        expect(authDecision.decision).toBe('DENY');
+        expect(authDecision.code).toBe('EMERGENCY_REVOKED');
+
+        // Pre-flight executeTool test
+        const toolRes = await client.executeTool({
+            tool: 'format_drive',
+            arguments: {},
+        });
+        expect(toolRes.allowed).toBe(false);
+        expect(toolRes.decision).toBe('DENY');
+        expect(toolRes.isError).toBe(true);
+
+        // Reset target
+        client.resetKillSwitchLocal('rogue_agent');
+        expect(client.isRevoked('rogue_agent')).toBe(false);
+        // Others still revoked
+        expect(client.isRevoked(undefined, 'REVOKED_LIC')).toBe(true);
+
+        // Global reset
+        client.resetKillSwitchLocal();
+        expect(client.isRevoked(undefined, 'REVOKED_LIC')).toBe(false);
+    });
+
+    it('should protect agent swarm loop and throw EMERGENCY_REVOKED when kill switch trips', async () => {
+        let loopIterations = 0;
+        const runSwarm = async () => {
+            loopIterations++;
+            return 'Swarm step complete';
+        };
+
+        const guardedSwarm = client.protectAgentSwarm(runSwarm, { subject: 'swarm_alpha' });
+
+        // Normal execution
+        const res = await guardedSwarm();
+        expect(res).toBe('Swarm step complete');
+        expect(loopIterations).toBe(1);
+
+        // Trip emergency kill switch for swarm
+        client.tripKillSwitchLocal({ subject: 'swarm_alpha' });
+
+        // Next execution must throw PolicyDeniedError with EMERGENCY_REVOKED code
+        try {
+            await guardedSwarm();
+            expect.unreachable('Should have thrown PolicyDeniedError');
+        } catch (err: any) {
+            expect(err.name).toBe('PolicyDeniedError');
+            expect(err.code).toBe('EMERGENCY_REVOKED');
+            expect(err.message).toContain('halted by active emergency kill switch');
+        }
+        expect(loopIterations).toBe(1); // Didn't increment
+    });
+
+    it('should sync revocations and reconcile snapshot', async () => {
+        server.use(
+            http.get('https://api.test/functions/v1/v1-stream-revocations', () => {
+                return HttpResponse.json({
+                    snapshot: true,
+                    events: [
+                        { type: 'subject', identifier: 'compromised_bot', reason: 'Leaked API token' },
+                        { type: 'license', identifier: 'LIC_PIRATED_01', reason: 'Chargeback' },
+                    ],
+                });
+            })
+        );
+
+        let receivedEvent: any = null;
+        await client.syncRevocations({
+            onRevocation: (ev) => { receivedEvent = ev; },
+        });
+
+        expect(client.isRevoked('compromised_bot')).toBe(true);
+        expect(client.isRevoked(undefined, 'LIC_PIRATED_01')).toBe(true);
+        expect(receivedEvent).not.toBeNull();
+
+        // Server clears compromised_bot, keeping only LIC_PIRATED_01
+        server.use(
+            http.get('https://api.test/functions/v1/v1-stream-revocations', () => {
+                return HttpResponse.json({
+                    snapshot: true,
+                    events: [
+                        { type: 'license', identifier: 'LIC_PIRATED_01', reason: 'Chargeback' },
+                    ],
+                });
+            })
+        );
+
+        let restoredTarget: any = null;
+        await client.syncRevocations({
+            onRestore: (t) => { restoredTarget = t; },
+        });
+
+        // Reconciled: compromised_bot un-revoked
+        expect(client.isRevoked('compromised_bot')).toBe(false);
+        expect(client.isRevoked(undefined, 'LIC_PIRATED_01')).toBe(true);
+        expect(restoredTarget).toEqual({ type: 'subject', identifier: 'compromised_bot' });
+    });
 });

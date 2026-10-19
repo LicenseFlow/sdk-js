@@ -294,6 +294,73 @@ export interface McpToolDefinition {
     inputSchema?: Record<string, unknown>;
 }
 
+// ── Real-time revocation types ──
+
+export type RevocationTargetType = 'subject' | 'license' | 'tool' | 'resource' | 'organization';
+const KNOWN_REVOCATION_TYPES = new Set<string>(['subject', 'license', 'tool', 'resource', 'organization']);
+
+export interface RevocationEvent {
+    type: RevocationTargetType;
+    identifier: string;
+    reason: string;
+    killSwitchId?: string;
+    expiresAt?: string | null;
+}
+
+export interface KillSwitchListenerOptions {
+    /** Poll interval in ms (default 5000, minimum 250). */
+    pollIntervalMs?: number;
+    /** Override feed path (default `/functions/v1/v1-stream-revocations`). */
+    endpoint?: string;
+    /** Called once per newly-revoked target. */
+    onRevocation?: (event: RevocationEvent) => void;
+    /** Called when a server-side revocation is restored or expires. */
+    onRestore?: (target: { type: RevocationTargetType; identifier: string }) => void;
+    /** Called on poll failures (network, 401, ...). Polling continues. */
+    onError?: (error: unknown) => void;
+}
+
+// ── ChatOps approval webhook types (Slack Block Kit / Teams Adaptive Cards) ──
+// Votes only count when the provider user is linked in `approver_identity_links`
+// to an org owner/admin; a valid provider signature alone is not sufficient.
+
+export type ApprovalDecisionValue = 'approve' | 'reject';
+
+export interface SlackActionPayload {
+    type: 'block_actions';
+    user: { id: string; username?: string; team_id?: string };
+    team?: { id: string; domain?: string };
+    actions: Array<{ action_id: string; value: string; block_id?: string }>;
+    response_url?: string;
+    trigger_id?: string;
+}
+
+export interface TeamsActionPayload {
+    type: 'invoke' | 'message';
+    from: { id: string; aadObjectId?: string; name?: string };
+    conversation?: { id: string; tenantId?: string };
+    value: { approval_request_id: string; decision: ApprovalDecisionValue; [k: string]: unknown };
+}
+
+export interface ApproverVerificationResult {
+    /** True only when the provider identity maps to an org owner/admin. */
+    counted: boolean;
+    provider: 'slack' | 'teams';
+    providerUserId: string;
+    linkedUserId?: string | null;
+    role?: 'owner' | 'admin' | string | null;
+    reason?: string;
+}
+
+export interface MultiPartyApprovalState {
+    approvalRequestId: string;
+    status: 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled';
+    requiredApprovals: number;
+    approvalsCounted: number;
+    rejectionsCounted: number;
+    voters: ApproverVerificationResult[];
+}
+
 export class LicenseFlowClient {
     private api: AxiosInstance;
     private audit: AuditLogger;
@@ -384,6 +451,19 @@ export class LicenseFlowClient {
      * to perform an action on a protected resource under active policies, quotas, and budgets.
      */
     async authorize(options: AuthorizeOptions): Promise<AuthorizationDecision> {
+        // Fail-closed local pre-flight: no network round trip when a kill switch is active
+        const preflightLicense = options.licenseKey || this.config.licenseKey;
+        if (this.isRevoked(options.subject, preflightLicense, undefined, options.resource)) {
+            return {
+                allowed: false,
+                decision: 'DENY',
+                code: 'EMERGENCY_REVOKED',
+                reason: 'Target revoked by active emergency kill switch',
+                action: options.action || '*',
+                latency_ms: 0,
+                evaluated_at: new Date().toISOString(),
+            };
+        }
         try {
             const licenseKey = options.licenseKey || this.config.licenseKey;
             const payload = {
@@ -449,7 +529,7 @@ export class LicenseFlowClient {
         const licenseKey = options.licenseKey || this.config.licenseKey;
 
         // Zero-latency local kill switch & revocation check
-        if (this.isRevoked(options.agentId, licenseKey, options.tool)) {
+        if (this.isRevoked(options.subject || options.agentId, licenseKey, options.tool)) {
             return {
                 allowed: false,
                 decision: 'DENY',
@@ -1245,65 +1325,174 @@ export class LicenseFlowClient {
         }
     }
 
-    // ── Real-Time Kill-Switch & Revocation Stream (Milestone 3 Parity) ──
+    // ── Real-Time Kill-Switch & Revocation Stream (Python SDK parity) ──
 
     public readonly revokedSubjects = new Set<string>();
     public readonly revokedLicenses = new Set<string>();
     public readonly revokedTools = new Set<string>();
+    public readonly revokedResources = new Set<string>();
+    /** True while an organization-wide kill switch is active. */
+    public organizationRevoked = false;
     private killSwitchListenerInterval: ReturnType<typeof setInterval> | null = null;
+    private killSwitchPollInFlight = false;
+    /** `${type}:${identifier}` keys that came from the server snapshot. */
+    private serverRevocationKeys = new Set<string>();
+    /** `${type}:${identifier}` keys tripped locally; never cleared by reconciliation. */
+    private localRevocationKeys = new Set<string>();
+
+    private revocationSetFor(type: RevocationTargetType): Set<string> | null {
+        switch (type) {
+            case 'subject': return this.revokedSubjects;
+            case 'license': return this.revokedLicenses;
+            case 'tool': return this.revokedTools;
+            case 'resource': return this.revokedResources;
+            default: return null;
+        }
+    }
+
+    private applyRevocation(type: RevocationTargetType, identifier: string): void {
+        if (type === 'organization') { this.organizationRevoked = true; return; }
+        this.revocationSetFor(type)?.add(identifier);
+        // Drop cached verifications/decisions that mention the target
+        for (const key of this.cache.keys()) {
+            if (key.includes(identifier)) this.cache.del(key);
+        }
+    }
+
+    private removeRevocation(type: RevocationTargetType, identifier: string): void {
+        if (type === 'organization') { this.organizationRevoked = false; return; }
+        this.revocationSetFor(type)?.delete(identifier);
+    }
 
     /**
-     * Check if a subject, license, or tool is currently marked revoked in local memory.
-     * Zero network overhead (<100ns).
+     * Check if a subject, license, tool, or resource is currently revoked in local memory.
+     * No network call: this is a Set lookup.
      */
-    isRevoked(subjectId?: string, licenseId?: string, toolName?: string): boolean {
+    isRevoked(subjectId?: string, licenseId?: string, toolName?: string, resourceId?: string): boolean {
+        if (this.organizationRevoked) return true;
         if (subjectId && this.revokedSubjects.has(subjectId)) return true;
         if (licenseId && this.revokedLicenses.has(licenseId)) return true;
         if (toolName && this.revokedTools.has(toolName)) return true;
+        if (resourceId && this.revokedResources.has(resourceId)) return true;
         return false;
     }
 
     /**
-     * Locally trip a kill switch immediately (e.g. on SSE event or unit test).
+     * Locally trip a kill switch immediately (e.g. on an out-of-band signal or in tests).
+     * Local trips survive listener reconciliation until reset explicitly.
      */
-    tripKillSwitchLocal(options: { subject?: string; license?: string; tool?: string }): void {
-        if (options.subject) this.revokedSubjects.add(options.subject);
-        if (options.license) this.revokedLicenses.add(options.license);
-        if (options.tool) this.revokedTools.add(options.tool);
+    tripKillSwitchLocal(options: { subject?: string; license?: string; tool?: string; resource?: string; organization?: boolean }): void {
+        const entries: Array<[RevocationTargetType, string | undefined]> = [
+            ['subject', options.subject], ['license', options.license],
+            ['tool', options.tool], ['resource', options.resource],
+        ];
+        for (const [type, id] of entries) {
+            if (!id) continue;
+            this.applyRevocation(type, id);
+            this.localRevocationKeys.add(`${type}:${id}`);
+        }
+        if (options.organization) {
+            this.applyRevocation('organization', '*');
+            this.localRevocationKeys.add('organization:*');
+        }
     }
 
     /**
-     * Clear all local revocation caches.
+     * Clear local revocations. With no argument, clears everything (previous behaviour).
+     * With an identifier, removes just that target from every set.
      */
-    resetKillSwitchLocal(): void {
-        this.revokedSubjects.clear();
-        this.revokedLicenses.clear();
-        this.revokedTools.clear();
+    resetKillSwitchLocal(identifier?: string): void {
+        if (identifier === undefined) {
+            this.revokedSubjects.clear();
+            this.revokedLicenses.clear();
+            this.revokedTools.clear();
+            this.revokedResources.clear();
+            this.organizationRevoked = false;
+            this.localRevocationKeys.clear();
+            this.serverRevocationKeys.clear();
+            return;
+        }
+        for (const type of ['subject', 'license', 'tool', 'resource'] as const) {
+            this.removeRevocation(type, identifier);
+            this.localRevocationKeys.delete(`${type}:${identifier}`);
+            this.serverRevocationKeys.delete(`${type}:${identifier}`);
+        }
     }
 
     /**
-     * Start background real-time revocation listener.
+     * Fetch the revocation snapshot once and reconcile local state.
+     * Targets missing from the snapshot (restored or expired) are un-revoked,
+     * unless they were tripped locally. Returns the parsed events.
      */
-    startKillSwitchListener(options?: { pollIntervalMs?: number; endpoint?: string }): void {
-        this.stopKillSwitchListener();
-        const intervalMs = options?.pollIntervalMs ?? 5000;
+    async syncRevocations(options?: Pick<KillSwitchListenerOptions, 'endpoint' | 'onRevocation' | 'onRestore'>): Promise<RevocationEvent[]> {
         const endpoint = options?.endpoint ?? '/functions/v1/v1-stream-revocations';
+        const response = await this.api.get(endpoint, {
+            params: this.config.licenseKey ? { license_key: this.config.licenseKey } : undefined,
+        });
+        const raw: any[] = response.data?.events ?? response.data?.kill_switches ?? [];
+        const events: RevocationEvent[] = [];
+        const nextKeys = new Set<string>();
 
-        this.killSwitchListenerInterval = setInterval(async () => {
-            try {
-                const response = await this.api.get(endpoint, {
-                    params: { license_key: this.config.licenseKey },
-                });
-                const events: Array<{ type: string; identifier: string }> = response.data?.events ?? [];
-                for (const ev of events) {
-                    if (ev.type === 'subject') this.revokedSubjects.add(ev.identifier);
-                    if (ev.type === 'license') this.revokedLicenses.add(ev.identifier);
-                    if (ev.type === 'tool') this.revokedTools.add(ev.identifier);
-                }
-            } catch (err) {
-                // Silently backoff on transient network error
+        for (const item of raw) {
+            const type = String(item?.type ?? item?.target_type ?? 'subject') as RevocationTargetType;
+            const identifier = String(item?.identifier ?? item?.target_identifier ?? '');
+            if (!identifier || !KNOWN_REVOCATION_TYPES.has(type)) continue;
+            const key = `${type}:${type === 'organization' ? '*' : identifier}`;
+            nextKeys.add(key);
+            const event: RevocationEvent = {
+                type, identifier, reason: item?.reason ?? 'Emergency kill switch',
+                killSwitchId: item?.kill_switch_id, expiresAt: item?.expires_at ?? null,
+            };
+            events.push(event);
+            if (!this.serverRevocationKeys.has(key)) {
+                this.applyRevocation(type, identifier);
+                options?.onRevocation?.(event);
             }
-        }, intervalMs);
+        }
+
+        // Only a full snapshot is safe to reconcile against
+        if (response.data?.snapshot === true) {
+            for (const key of this.serverRevocationKeys) {
+                if (nextKeys.has(key) || this.localRevocationKeys.has(key)) continue;
+                const sep = key.indexOf(':');
+                const type = key.slice(0, sep) as RevocationTargetType;
+                const identifier = key.slice(sep + 1);
+                this.removeRevocation(type, identifier);
+                options?.onRestore?.({ type, identifier });
+            }
+            this.serverRevocationKeys = nextKeys;
+        } else {
+            for (const k of nextKeys) this.serverRevocationKeys.add(k);
+        }
+        return events;
+    }
+
+    /**
+     * Start the background revocation listener. Polls immediately, then every
+     * `pollIntervalMs`. The timer is unref'd so it never keeps Node alive.
+     * Returns a stop function (equivalent to `stopKillSwitchListener()`).
+     */
+    startKillSwitchListener(options?: KillSwitchListenerOptions): () => void {
+        this.stopKillSwitchListener();
+        const intervalMs = Math.max(250, options?.pollIntervalMs ?? 5000);
+
+        const tick = async () => {
+            if (this.killSwitchPollInFlight) return; // avoid overlapping polls on slow links
+            this.killSwitchPollInFlight = true;
+            try {
+                await this.syncRevocations(options);
+            } catch (err) {
+                options?.onError?.(err);
+            } finally {
+                this.killSwitchPollInFlight = false;
+            }
+        };
+
+        void tick();
+        const timer = setInterval(tick, intervalMs);
+        (timer as any).unref?.();
+        this.killSwitchListenerInterval = timer;
+        return () => this.stopKillSwitchListener();
     }
 
     /**
@@ -1314,6 +1503,32 @@ export class LicenseFlowClient {
             clearInterval(this.killSwitchListenerInterval);
             this.killSwitchListenerInterval = null;
         }
+    }
+
+    /**
+     * Wrap an agent loop / tool function so it aborts with PolicyDeniedError
+     * (code EMERGENCY_REVOKED) when the subject, license, or tool is revoked.
+     * Works with LangChain.js tools, LlamaIndex.TS, Vercel AI SDK `execute` handlers, etc.
+     *
+     * @example
+     * const guarded = client.protectAgentSwarm(runAgent, { subject: 'agent_support' });
+     */
+    protectAgentSwarm<A extends unknown[], R>(
+        fn: (...args: A) => R | Promise<R>,
+        options: { subject?: string; licenseKey?: string; tool?: string; resource?: string } = {},
+    ): (...args: A) => Promise<R> {
+        return async (...args: A): Promise<R> => {
+            const subject = options.subject ?? 'agent_swarm';
+            const license = options.licenseKey ?? this.config.licenseKey;
+            if (this.isRevoked(subject, license, options.tool, options.resource)) {
+                throw new PolicyDeniedError(
+                    `Agent swarm '${subject}' halted by active emergency kill switch`,
+                    'EMERGENCY_REVOKED',
+                    'EMERGENCY_REVOKED',
+                );
+            }
+            return fn(...args);
+        };
     }
 
     /**
