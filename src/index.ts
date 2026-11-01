@@ -7,6 +7,7 @@ import { machineIdSync } from 'node-machine-id';
 import NodeCache from 'node-cache';
 import os from 'os';
 import { webcrypto } from 'node:crypto'; // For offline verification
+export { EntitlementCache, type CacheConfig, type CachedEntry } from './cache.js';
 
 
 /**
@@ -1504,6 +1505,21 @@ export class LicenseFlowClient {
             this.killSwitchListenerInterval = null;
         }
     }
+
+    /**
+     * Alias for startKillSwitchListener. Starts the background revocation stream listener.
+     */
+    startRevocationListener(options?: KillSwitchListenerOptions): () => void {
+        return this.startKillSwitchListener(options);
+    }
+
+    /**
+     * Alias for stopKillSwitchListener. Stops the background revocation stream listener.
+     */
+    stopRevocationListener(): void {
+        this.stopKillSwitchListener();
+    }
+
 
     /**
      * Wrap an agent loop / tool function so it aborts with PolicyDeniedError

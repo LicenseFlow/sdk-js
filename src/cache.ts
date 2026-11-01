@@ -157,6 +157,24 @@ export class EntitlementCache {
   }
 
   /**
+   * Evict all entries whose key contains the target pattern (e.g. subject, license, or tool id).
+   * Used for instant sub-millisecond cache eviction when a revocation event is received.
+   */
+  evictMatching(pattern: string): number {
+    let evicted = 0;
+    for (const key of Array.from(this.memory.keys())) {
+      if (key.includes(pattern)) {
+        this.memory.delete(key);
+        evicted++;
+      }
+    }
+    if (evicted > 0) {
+      this.persistToDisk();
+    }
+    return evicted;
+  }
+
+  /**
    * Clear all cached entries.
    */
   flush(): void {
