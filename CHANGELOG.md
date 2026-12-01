@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+- `verifyOfflineLicense` now checks the company's signed revocation list, so revoked offline licenses are rejected (`LICENSE_REVOKED`). A fresh list is fetched when credentials are configured; pass `revocationList` from your last sync when offline, and `requireRevocationCheck: true` to refuse licenses when no current list is available.
+- New `fetchOfflineRevocationList()` returns the signed list to store next to the license file.
+
 ## [2.3.0] - 2026-10-13
 
 ### Changed

@@ -362,6 +362,56 @@ export interface MultiPartyApprovalState {
     voters: ApproverVerificationResult[];
 }
 
+export interface OfflineRevocationList {
+    version: string;
+    crl: {
+        organization_id: string;
+        issued_at: string;
+        next_update: string;
+        /** SHA-256 hex fingerprints of revoked license keys. */
+        revoked: string[];
+    };
+    signature: string;
+    signature_algorithm?: 'Ed25519';
+}
+
+export interface VerifyOfflineLicenseOptions {
+    /** Signed revocation list from your last sync (object or JSON text). */
+    revocationList?: OfflineRevocationList | string;
+    /** Fetch a fresh revocation list when credentials are configured (default true). */
+    checkOnline?: boolean;
+    /** Refuse the license when no valid, current revocation list can be checked (default false). */
+    requireRevocationCheck?: boolean;
+}
+
+async function sha256Hex(value: string): Promise<string> {
+    const digest = await webcrypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+    return Buffer.from(digest).toString('hex');
+}
+
+async function verifyEd25519(message: string, signatureBase64: string, publicKeyHex: string): Promise<boolean> {
+    const cryptoKey = await webcrypto.subtle.importKey(
+        'raw',
+        Buffer.from(publicKeyHex, 'hex'),
+        { name: 'Ed25519', namedCurve: 'Ed25519' } as any,
+        false,
+        ['verify']
+    );
+    return webcrypto.subtle.verify('Ed25519', cryptoKey, Buffer.from(signatureBase64, 'base64'), new TextEncoder().encode(message));
+}
+
+/** Verifies a signed revocation list and returns its contents. */
+export async function verifyRevocationList(list: OfflineRevocationList, publicKeyHex: string): Promise<OfflineRevocationList['crl']> {
+    const crl = list?.crl;
+    if (!crl || typeof list.signature !== 'string' || !Array.isArray(crl.revoked) || typeof crl.organization_id !== 'string') {
+        throw new LicenseFlowError('Invalid offline revocation list format', 'INVALID_REVOCATION_LIST', 400);
+    }
+    if (!(await verifyEd25519(JSON.stringify(crl), list.signature, publicKeyHex))) {
+        throw new LicenseFlowError('Invalid offline revocation list signature', 'INVALID_REVOCATION_LIST', 400);
+    }
+    return crl;
+}
+
 export class LicenseFlowClient {
     private api: AxiosInstance;
     private audit: AuditLogger;
@@ -1042,9 +1092,29 @@ export class LicenseFlowClient {
     }
 
     /**
-     * Phase 5: Offline Licensing - Verify offline license file
+     * Phase 5: Offline Licensing - Fetch the company's signed revocation list.
+     * The list holds SHA-256 fingerprints of revoked license keys and is signed
+     * with the same Ed25519 key as offline license files. Persist it next to the
+     * license file so offline checks can still reject revoked licenses.
      */
-    async verifyOfflineLicense(licenseFile: string, publicKey: string): Promise<any> {
+    async fetchOfflineRevocationList(): Promise<OfflineRevocationList> {
+        try {
+            const response = await this.api.post('/functions/v1/generate-offline-license', { action: 'revocation_list' });
+            this.lastRevocationList = response.data as OfflineRevocationList;
+            return this.lastRevocationList;
+        } catch (error: any) {
+            throw this.handleError(error);
+        }
+    }
+
+    /**
+     * Phase 5: Offline Licensing - Verify offline license file.
+     * Checks the signature, expiry and the signed revocation list. When online
+     * (API key or client token configured) a fresh list is fetched; otherwise
+     * pass `revocationList` from your last sync. Set `requireRevocationCheck`
+     * to refuse licenses when no valid revocation list can be checked.
+     */
+    async verifyOfflineLicense(licenseFile: string, publicKey: string, options: VerifyOfflineLicenseOptions = {}): Promise<any> {
         try {
             const data = JSON.parse(licenseFile);
 
@@ -1052,27 +1122,7 @@ export class LicenseFlowClient {
                 throw new Error('Invalid offline license format');
             }
 
-            const message = JSON.stringify(data.license);
-            const encoder = new TextEncoder();
-            const messageBuffer = encoder.encode(message);
-            const signatureBuffer = Buffer.from(data['signature'], 'base64');
-            const publicKeyBuffer = Buffer.from(publicKey, 'hex');
-
-            const cryptoKey = await webcrypto.subtle.importKey(
-                'raw',
-                publicKeyBuffer,
-                { name: 'Ed25519', namedCurve: 'Ed25519' },
-                false,
-                ['verify']
-            );
-
-            const isValid = await webcrypto.subtle.verify(
-                'Ed25519',
-                cryptoKey,
-                signatureBuffer,
-                messageBuffer
-            );
-
+            const isValid = await verifyEd25519(JSON.stringify(data.license), data['signature'], publicKey);
             if (!isValid) {
                 throw new Error('Invalid offline license signature');
             }
@@ -1082,10 +1132,45 @@ export class LicenseFlowClient {
                 throw new Error('Offline license has expired');
             }
 
+            const revocationList = await this.resolveRevocationList(options);
+            if (revocationList) {
+                const crl = await verifyRevocationList(revocationList, publicKey);
+                if (data.license.organization_id && crl.organization_id !== data.license.organization_id) {
+                    throw new LicenseFlowError('Revocation list belongs to a different company', 'INVALID_REVOCATION_LIST', 400);
+                }
+                const fingerprint = await sha256Hex(String(data.license.key ?? ''));
+                if (crl.revoked.map((h) => h.toLowerCase()).includes(fingerprint)) {
+                    throw new LicenseFlowError('Offline license has been revoked', 'LICENSE_REVOKED', 403);
+                }
+                const stale = Date.parse(crl.next_update) < Date.now();
+                if (stale && options.requireRevocationCheck) {
+                    throw new LicenseFlowError('Offline revocation list is out of date', 'REVOCATION_LIST_STALE', 400);
+                }
+            } else if (options.requireRevocationCheck) {
+                throw new LicenseFlowError('No revocation list available to check this offline license', 'REVOCATION_CHECK_UNAVAILABLE', 400);
+            }
+
             return data.license;
         } catch (error: any) {
             throw this.handleError(error);
         }
+    }
+
+    private lastRevocationList: OfflineRevocationList | null = null;
+
+    private async resolveRevocationList(options: VerifyOfflineLicenseOptions): Promise<OfflineRevocationList | null> {
+        const supplied = typeof options.revocationList === 'string'
+            ? JSON.parse(options.revocationList) as OfflineRevocationList
+            : options.revocationList ?? null;
+        const canFetch = options.checkOnline !== false && Boolean(this.config.apiKey || this.config.clientToken);
+        if (canFetch) {
+            try {
+                return await this.fetchOfflineRevocationList();
+            } catch {
+                // Offline or no list yet: fall back to the supplied or last fetched list.
+            }
+        }
+        return supplied ?? this.lastRevocationList;
     }
 
     // ── Floating License Lease Methods ──
@@ -1771,6 +1856,7 @@ export class LicenseFlowClient {
     };
 
     private handleError(error: any): LicenseFlowError {
+        if (error instanceof LicenseFlowError) return error;
         if (axios.isAxiosError(error)) {
             const status = error.response?.status;
             const data = error.response?.data;

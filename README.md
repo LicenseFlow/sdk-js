@@ -247,6 +247,16 @@ try {
 }
 ```
 
+Revoked offline licenses are rejected by checking the company's signed revocation list. When an API key or client token is configured, a fresh list is fetched automatically. For air-gapped machines, sync the list while online and pass it in:
+
+```typescript
+const list = await client.fetchOfflineRevocationList(); // store next to license.lic
+await client.verifyOfflineLicense(licenseFile, publicKey, {
+  revocationList: list,
+  requireRevocationCheck: true, // refuse when no current list can be checked
+});
+```
+
 #### `validateProofOffline(proof, secret?)` — Validate JWT proof without network
 
 ```typescript
