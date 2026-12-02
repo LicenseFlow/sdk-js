@@ -3,7 +3,10 @@ import { AuditLogger, type AuditLogOptions } from './auditLog.js';
 import axiosRetry from 'axios-retry';
 import { canonicalUrlFor } from './endpoints.js';
 import * as jose from 'jose';
-import { machineIdSync } from 'node-machine-id';
+// node-machine-id is a CommonJS webpack bundle: Node's ESM loader cannot see
+// its named exports, so read them from the default (module.exports) object.
+import nodeMachineId from 'node-machine-id';
+const { machineIdSync } = nodeMachineId;
 import NodeCache from 'node-cache';
 import os from 'os';
 import { webcrypto } from 'node:crypto'; // For offline verification
