@@ -10,7 +10,8 @@
   "scripts": {
     "build": "tsc",
     "test": "vitest run",
-    "prepublishOnly": "npm run build"
+    "prepublishOnly": "npm run build && npm run smoke",
+    "smoke": "node -e \"import('./dist/index.js').then(m => { if (typeof m.LicenseFlowClient !== 'function') throw new Error('LicenseFlowClient missing'); new m.LicenseFlowClient({ apiKey: 'smoke', baseUrl: 'http://127.0.0.1:9' }).getHardwareId(); console.log('dist loads'); })\""
   },
   "keywords": [
     "license",
