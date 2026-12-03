@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.1] - 2026-12-03
+
+### Fixed
+- The package now loads under Node's ES module loader. `node-machine-id` is CommonJS, so its `machineIdSync` is read from the default export; previously importing `licenseflow` threw "does not provide an export named 'machineIdSync'".
+- `npm publish` now runs a smoke check that loads the built `dist` with plain Node, so a package that cannot load is never published.
+
+### Changed
+- Requires `axios` ^1.21.1, which includes current security fixes (resolves follow-redirects 1.16.3).
+
 ### Security
 - `verifyOfflineLicense` now checks the company's signed revocation list, so revoked offline licenses are rejected (`LICENSE_REVOKED`). A fresh list is fetched when credentials are configured; pass `revocationList` from your last sync when offline, and `requireRevocationCheck: true` to refuse licenses when no current list is available.
 - New `fetchOfflineRevocationList()` returns the signed list to store next to the license file.
