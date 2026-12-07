@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0](https://github.com/Lade007/seamless-ux-studio/compare/sdk-js-vv2.3.1...sdk-js-vv2.4.0) (2026-12-07)
+
+
+### Features
+
+* implement core authorization and governance control plane in Supabase edge function and tests ([e540f2c](https://github.com/Lade007/seamless-ux-studio/commit/e540f2c074a471faf5802acd7f1e2c8584bfc394))
+* implement MCP enforcement gateway, SSRF guard, runtime SDK middleware, and test suite ([3888fb5](https://github.com/Lade007/seamless-ux-studio/commit/3888fb51695769bedfa0fea3c9c8796bdb151121))
+* **milestone-3:** implement kms envelope byok vault, js sdk killswitch listener, and self-hosted schema sync ([8498f0c](https://github.com/Lade007/seamless-ux-studio/commit/8498f0c60d435458e92d9ce0a699de1a7269f974))
+* **platform:** consolidate duplicate pages, modernize sidebar, enforce tier gating, and align CLI/SDK canonical endpoints ([e2d2d68](https://github.com/Lade007/seamless-ux-studio/commit/e2d2d68404960b9e555cb8af56379cba28ae5bb9))
+* real-time revocation listener in JS SDK, CLI kill-switch diagnostic test, and self-hosted telemetry profile ([e6b83f1](https://github.com/Lade007/seamless-ux-studio/commit/e6b83f1d959ce33921adc5134d03b3075122d554))
+* **sdk,compliance:** real-time revocation listener and standalone Merkle verification CLI ([07062b9](https://github.com/Lade007/seamless-ux-studio/commit/07062b95b7e7b6db900106db223bdde5b50c81ef))
+
+
+### Bug Fixes
+
+* **security:** Update axios from 1.13.2 to 1.20.0 ([a18bb69](https://github.com/Lade007/seamless-ux-studio/commit/a18bb6911c7f1e5454661dc25eb29e7184924bf0))
+
 ## [Unreleased]
 
 ## [2.3.1] - 2026-12-03
